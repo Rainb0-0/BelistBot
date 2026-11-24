@@ -1,0 +1,8 @@
+name = "belist-petition-bot"
+main = "src/index.js"
+compatibility_date = "2026-11-24"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "belist-petitions"
+database_id = "00000000-0000-0000-0000-000000000000"
