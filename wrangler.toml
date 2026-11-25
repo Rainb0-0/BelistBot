@@ -5,4 +5,4 @@ compatibility_date = "2026-11-24"
 [[d1_databases]]
 binding = "DB"
 database_name = "belist-petitions"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "1c183595-0f31-4f64-96da-70da57d6fdee"
