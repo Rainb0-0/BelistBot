@@ -10,6 +10,7 @@ const DEFAULT_LIMITS = Object.freeze({
   list: { max: 5, seconds: 60 },
   export: { max: 3, seconds: 3600 }
 });
+let botIdentity;
 
 export default {
   async fetch(request, env) {
@@ -68,11 +69,13 @@ export function normalizeTitle(value) {
   const title = String(value || "").trim();
   return title && Array.from(title).length <= MAX_TITLE_LENGTH ? title : null;
 }
-export function renderPetition(title, emails, total) {
+export function renderPetition(title, emails, total, botUsername) {
   const preview = emails.length
     ? emails.slice(0, PREVIEW_SIZE).map((email, i) => (i + 1) + ". " + email).join("\n")
     : "No emails yet.";
-  return title + "\nEnlisted: " + total + "\n\nEmails (first " + PREVIEW_SIZE + "):\n" + preview;
+  const signup = botUsername ? "\n\nFirst time? Tap “Register in private” to open @" + botUsername +
+    ". Tap Start and send your email, then return here and tap “Enlist / revoke”." : "";
+  return title + "\nEnlisted: " + total + signup + "\n\nEmails (first " + PREVIEW_SIZE + "):\n" + preview;
 }
 export function defaultRateLimit(action) {
   const limit = DEFAULT_LIMITS[action];
@@ -103,11 +106,18 @@ async function telegram(env, method, payload) {
   }
   return result.result;
 }
-async function sendDocument(env, chatId, filename, contents, caption) {
+async function getBotUsername(env) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (botIdentity?.token === token) return botIdentity.username;
+  const { username } = await telegram(env, "getMe", {});
+  botIdentity = { token, username };
+  return username;
+}
+async function sendDocument(env, chatId, filename, contents, caption, type = "text/plain") {
   const form = new FormData();
   form.set("chat_id", String(chatId));
   form.set("caption", caption);
-  form.set("document", new Blob([contents], { type: "text/plain; charset=utf-8" }), filename);
+  form.set("document", new Blob([contents], { type: type + "; charset=utf-8" }), filename);
   const response = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendDocument", {
     method: "POST",
     body: form
@@ -137,10 +147,12 @@ async function handleMessage(message, env) {
     const user = await getUser(env.DB, userId);
     if (user.email) {
       await env.DB.prepare("UPDATE users SET awaiting_email = 0 WHERE telegram_id = ?").bind(userId).run();
-      await sendMessage(env, userId, "You are registered. Use /help to see bot commands.");
+      await sendMessage(env, userId, "You’re already registered. Return to the group petition and tap “Enlist / revoke” to join. Use /help to see bot commands.");
     } else {
       await env.DB.prepare("UPDATE users SET awaiting_email = 1 WHERE telegram_id = ?").bind(userId).run();
-      await sendMessage(env, userId, privacyNotice() + "\n\nSend your student email address in this chat to register.");
+      await sendMessage(env, userId, "Step 1: Send your student email address here in this private chat.\n" +
+        "Step 2: After registration is confirmed, return to the group petition and tap “Enlist / revoke” to join.\n\n" +
+        privacyNotice());
     }
     return;
   }
@@ -152,7 +164,7 @@ async function handleMessage(message, env) {
     return;
   }
   if (user && user.awaiting_email) {
-    await saveEmail(env, userId, text);
+    await saveEmail(env, userId, text, !user.email);
     return;
   }
 
@@ -178,7 +190,7 @@ function privacyNotice() {
 function helpText() {
   return [
     "Petition bot commands:",
-    "/my_petitions — list your petitions and export one",
+    "/my_petitions — export your petition emails as plain text, a CC list, or contacts",
     "/change_email — change your registered email",
     "/id — show your Telegram ID",
     "In a group, type @botusername followed by a petition title and select the result.",
@@ -192,7 +204,7 @@ async function getUser(db, userId) {
   return db.prepare("SELECT telegram_id, email, awaiting_email FROM users WHERE telegram_id = ?")
     .bind(userId).first();
 }
-async function saveEmail(env, userId, value) {
+async function saveEmail(env, userId, value, firstRegistration) {
   const email = normalizeEmail(value);
   if (!isValidEmail(email)) {
     await sendMessage(env, userId, "That does not look like a valid email address. Please send a valid address.");
@@ -216,9 +228,11 @@ async function saveEmail(env, userId, value) {
     throw error;
   }
   const admin = await env.DB.prepare("SELECT 1 FROM admins WHERE telegram_id = ?").bind(userId).first();
-  await sendMessage(env, userId, admin
+  const confirmation = admin
     ? "Email registered. You are a bot admin. Use /help and /admins for admin commands."
-    : "Email registered. Use /help to see commands.");
+    : "Email registered. Use /help to see commands.";
+  await sendMessage(env, userId, confirmation +
+    (firstRegistration ? "\n\nTo join, return to the group petition and tap “Enlist / revoke”." : ""));
 }
 
 async function handleInlineQuery(query, env) {
@@ -247,6 +261,7 @@ async function handleInlineQuery(query, env) {
     return;
   }
 
+  const botUsername = await getBotUsername(env);
   const id = randomId();
   const expires = Math.floor(Date.now() / 1000) + CANDIDATE_TTL_SECONDS;
   await env.DB.prepare("DELETE FROM inline_candidates WHERE expires_at <= ?")
@@ -261,28 +276,38 @@ async function handleInlineQuery(query, env) {
       type: "article", id,
       title,
       description: "Insert this petition into the group.",
-      input_message_content: { message_text: renderPetition(title, [], 0) },
-      reply_markup: petitionKeyboard(id)
+      input_message_content: { message_text: renderPetition(title, [], 0, botUsername) },
+      reply_markup: petitionKeyboard(id, botUsername)
     }]
   });
 }
-function petitionKeyboard(id) {
-  return { inline_keyboard: [[
-    { text: "Enlist / revoke", callback_data: "toggle:" + id },
-    { text: "See list", callback_data: "list:" + id }
-  ]] };
+function petitionKeyboard(id, botUsername) {
+  return { inline_keyboard: [
+    [
+      { text: "Enlist / revoke", callback_data: "toggle:" + id },
+      { text: "See list", callback_data: "list:" + id }
+    ],
+    [{ text: "Register in private", url: "https://t.me/" + botUsername + "?start=register" }]
+  ] };
 }
 
 async function handleCallback(callback, env) {
   const userId = callback.from.id;
   const data = String(callback.data || "");
-  const user = await getUser(env.DB, userId);
-  if (!isRegistered(user)) {
-    await answerCallback(env, callback.id, "Start the bot and register your email first.", true);
-    return;
-  }
   const parts = data.split(":");
   const action = parts[0];
+  const user = await getUser(env.DB, userId);
+  if (!isRegistered(user)) {
+    if (action === "toggle" || action === "list") {
+      const botUsername = await getBotUsername(env);
+      const retry = action === "toggle" ? "Enlist / revoke" : "See list";
+      await answerCallback(env, callback.id, "Register first: tap “Register in private” or open @" + botUsername +
+        " in a private chat. Tap Start, send your email, then return and tap “" + retry + "”.", true);
+    } else {
+      await answerCallback(env, callback.id, "Start the bot and register your email first.", true);
+    }
+    return;
+  }
 
   if (action === "toggle" || action === "list") {
     if (!(await rateAllowed(env.DB, userId, action))) {
@@ -294,6 +319,7 @@ async function handleCallback(callback, env) {
       await answerCallback(env, callback.id, "This petition link expired. Insert it again from inline mode.", true);
       return;
     }
+    const botUsername = await getBotUsername(env);
     if (action === "toggle") {
       await env.DB.prepare(
         "INSERT INTO enlistments (petition_id, user_id, email_snapshot, active, updated_at) VALUES (?, ?, ?, 1, ?) " +
@@ -304,7 +330,7 @@ async function handleCallback(callback, env) {
       ).bind(petition.id, userId, user.email, nowIso()).run();
     }
     await answerCallback(env, callback.id, action === "toggle" ? "Enlistment status updated." : "Sending the list privately.");
-    await refreshPetitionMessage(env, callback, petition.id);
+    await refreshPetitionMessage(env, callback, petition.id, botUsername);
     if (action === "list") await sendListPage(env, userId, petition.id, 0, false, null);
     return;
   }
@@ -324,7 +350,7 @@ async function handleCallback(callback, env) {
     await answerCallback(env, callback.id);
     return showOwnerPetitions(env, userId, parseNonNegative(parts[1], 0), callback.message);
   }
-  if (action === "export") return exportPetition(env, callback, userId, parts[1]);
+  if (action === "export") return exportPetition(env, callback, userId, parts[1], parts[2]);
   await answerCallback(env, callback.id, "Unknown action.", true);
 }
 function parseNonNegative(value, fallback) {
@@ -378,7 +404,7 @@ async function currentEmails(db, petitionId, limit, offset) {
   ).bind(petitionId, limit, offset).all();
   return (result.results || []).map((row) => row.email_snapshot);
 }
-async function refreshPetitionMessage(env, callback, petitionId) {
+async function refreshPetitionMessage(env, callback, petitionId, botUsername) {
   const target = callback.inline_message_id
     ? { inline_message_id: callback.inline_message_id }
     : callback.message ? { chat_id: callback.message.chat.id, message_id: callback.message.message_id } : null;
@@ -388,7 +414,7 @@ async function refreshPetitionMessage(env, callback, petitionId) {
   const emails = await currentEmails(env.DB, petitionId, PREVIEW_SIZE, 0);
   try {
     await telegram(env, "editMessageText", {
-      ...target, text: renderPetition(petition.title, emails, total), reply_markup: petitionKeyboard(petitionId)
+      ...target, text: renderPetition(petition.title, emails, total, botUsername), reply_markup: petitionKeyboard(petitionId, botUsername)
     });
   } catch (error) {
     if (!String(error.message).includes("message is not modified")) throw error;
@@ -457,25 +483,75 @@ async function showPetitionOwnerControls(env, ownerId, petitionId) {
   if (!petition) return sendMessage(env, ownerId, "That petition is not yours or no longer exists.");
   const total = await countEnlistments(env.DB, petitionId);
   return sendMessage(env, ownerId, petition.title + "\nEnlisted: " + total, {
-    reply_markup: { inline_keyboard: [[{ text: "Export emails (.txt)", callback_data: "export:" + petitionId }]] }
+    reply_markup: { inline_keyboard: [
+      [{ text: "Export emails (.txt)", callback_data: "export:" + petitionId }],
+      [{ text: "Copy-ready CC list (.txt)", callback_data: "export:" + petitionId + ":cc" }],
+      [{ text: "Importable contacts (.vcf)", callback_data: "export:" + petitionId + ":vcf" }]
+    ] }
   });
 }
-async function exportPetition(env, callback, ownerId, petitionId) {
+function canPasteIntoCc(email) {
+  // Keep list separators and display-name syntax out of unquoted addresses.
+  return /^(?:"(?:[^"\\\s\x00-\x1f\x7f]|\\[!-~])+"|[^@,;:<>()"\\[\]\s\x00-\x1f\x7f]+)@[^@,;:<>()"\\[\]\s\x00-\x1f\x7f]+$/u.test(email);
+}
+function renderVCardContacts(emails) {
+  const encoder = new TextEncoder();
+  return emails.map((email) => {
+    const value = email.replaceAll("\\", "\\\\").replace(/\r\n|\r|\n/g, "\\n")
+      .replaceAll(";", "\\;").replaceAll(",", "\\,");
+    const lines = ["BEGIN:VCARD", "VERSION:3.0", "FN:" + value, "N:" + value + ";;;;",
+      "EMAIL;TYPE=INTERNET:" + value, "END:VCARD"];
+    return lines.map((line) => {
+      let folded = "";
+      let length = 0;
+      for (const char of line) {
+        const bytes = encoder.encode(char).length;
+        if (length + bytes > 75) {
+          folded += "\r\n ";
+          length = 1;
+        }
+        folded += char;
+        length += bytes;
+      }
+      return folded;
+    }).join("\r\n") + "\r\n";
+  }).join("");
+}
+async function exportPetition(env, callback, ownerId, petitionId, format) {
   const petition = await env.DB.prepare("SELECT id, title FROM petitions WHERE id = ? AND owner_id = ?")
     .bind(petitionId, ownerId).first();
   if (!petition) return answerCallback(env, callback.id, "Only the petition owner can export this list.", true);
   if (!(await rateAllowed(env.DB, ownerId, "export"))) {
     return answerCallback(env, callback.id, "Export limit reached. Please try again later.", true);
   }
-  const total = await countEnlistments(env.DB, petitionId);
-  if (!total) {
+  const emails = await currentEmails(env.DB, petitionId, -1, 0);
+  if (!emails.length) {
     await answerCallback(env, callback.id, "There are no enlisted emails to export.", true);
     return sendMessage(env, ownerId, "This petition has no enlisted emails yet.");
   }
-  const emails = await currentEmails(env.DB, petitionId, total, 0);
+  const filename = "petition-" + petitionId;
+  const caption = petition.title + " — " + emails.length + " enlisted email(s)";
+  if (format === "cc") {
+    const uniqueEmails = [...new Set(emails)];
+    const recipients = uniqueEmails.filter(canPasteIntoCc);
+    if (!recipients.length) {
+      return answerCallback(env, callback.id, "None of the enlisted addresses can be formatted for CC.", true);
+    }
+    const skipped = uniqueEmails.length - recipients.length;
+    const note = skipped ? "\nSkipped " + skipped + " address(es) with unsupported CC syntax." : "";
+    await answerCallback(env, callback.id, "Preparing your CC list.");
+    return sendDocument(env, ownerId, filename + "-cc.txt", recipients.join(", "),
+      petition.title + " — " + recipients.length + " CC recipient(s)\nCopy the file contents into the CC field." + note);
+  }
+  if (format === "vcf") {
+    const contacts = [...new Set(emails)];
+    await answerCallback(env, callback.id, "Preparing your contacts.");
+    return sendDocument(env, ownerId, filename + "-contacts.vcf", renderVCardContacts(contacts),
+      petition.title + " — " + contacts.length + " contact(s)\nImport this file into your email app’s contacts or address book.",
+      "text/vcard");
+  }
   await answerCallback(env, callback.id, "Preparing your export.");
-  return sendDocument(env, ownerId, "petition-" + petitionId + ".txt", emails.join("\n"),
-    petition.title + " — " + emails.length + " enlisted email(s)");
+  return sendDocument(env, ownerId, filename + ".txt", emails.join("\n"), caption);
 }
 
 async function handleAdminCommand(env, userId, command, text) {

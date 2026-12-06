@@ -17,10 +17,14 @@ Wrangler is the deployment tool; application runtime code has no external packag
 
 ## Usage
 
-- Start the bot privately and submit an email. It validates basic format, trims and lowercases addresses, and enforces uniqueness. It does not verify ownership.
+- To join your first petition, tap **Register in private** on the petition or open the bot username shown in the message. Tap **Start**, send your email in the private chat, and wait for confirmation. Then return to the group and tap **Enlist / revoke** to join. The bot checks basic email format, trims and lowercases addresses, and enforces uniqueness. It does not verify ownership.
 - In a group, type @botusername followed by a petition title and select the result. The petition is saved when someone presses its first button; unused inline candidates expire after 15 minutes.
 - The inline message shows title, count, and up to five active email addresses. Enlist / revoke toggles the account's status. See list sends the current list privately, 10 addresses per page.
-- Use /my_petitions privately to list owned petitions and export one as UTF-8 text with one email per line. An empty petition returns a message instead of an empty file.
+- Use `/my_petitions` privately and select a petition to export its active email list:
+  - **Copy-ready CC list (.txt):** Copy the comma-separated addresses into the CC field of a new message.
+  - **Importable contacts (.vcf):** Import the vCard file into a contacts app or address book that supports vCard (such as Google Contacts or Apple Contacts), then select the imported contacts in the CC field.
+  - **Export emails (.txt):** Download the original list with one address per line.
+  An empty petition returns a message instead of an empty file.
 - /change_email updates the registered address; existing enlistments keep their email snapshot.
 - The privacy notice explains indefinite storage, list access, owner exports, and lack of email ownership verification.
 
